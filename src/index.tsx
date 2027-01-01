@@ -25,7 +25,7 @@ interface Settings {
   };
   game: {
     enabled: boolean; mode: string; text_mode: number; speed: number;
-    color: RGB; revert_on_exit: boolean;
+    color: RGB; revert_on_exit: boolean; duration: number;
   };
 }
 
@@ -37,6 +37,7 @@ const disconnect = callable<[], boolean>("disconnect");
 const status = callable<[], { connected: boolean; address: string; name: string }>("status");
 const screen = callable<[boolean], boolean>("screen");
 const setBrightness = callable<[number], boolean>("set_brightness");
+const setClock = callable<[number, boolean, boolean, RGB], boolean>("set_clock");
 const applyDefault = callable<[], boolean>("apply_default");
 const gameStarted = callable<[number, string], boolean>("game_started");
 const gameStopped = callable<[], boolean>("game_stopped");
@@ -50,6 +51,7 @@ const COLORS: { label: string; data: RGB }[] = [
   { label: "Yellow", data: [255, 255, 0] },
   { label: "Magenta", data: [255, 0, 255] },
   { label: "Orange", data: [255, 128, 0] },
+  { label: "Very dark gray", data: [24, 24, 24] },
 ];
 const colorIdx = (c: RGB) => Math.max(0, COLORS.findIndex((x) => x.data.join() === c.join()));
 const opts = (labels: string[]) => labels.map((label, data) => ({ label, data }));
@@ -58,12 +60,17 @@ const TEXT_MODES = [
   { label: "Scroll up", data: 3 }, { label: "Scroll down", data: 4 }, { label: "Blink", data: 5 },
   { label: "Fade", data: 6 }, { label: "Tetris", data: 7 }, { label: "Fill", data: 8 },
 ];
+const CLOCK_STYLES = [
+  "Default", "Christmas", "Racing", "Inverted Full Screen",
+  "Animated Hourglass", "Frame 1", "Frame 2", "Frame 3",
+];
 const DEFAULT_MODES = [
   { label: "Clock", data: "clock" }, { label: "Solid color", data: "color" },
   { label: "Text", data: "text" }, { label: "Display off", data: "off" }, { label: "Leave as is", data: "none" },
 ];
 const GAME_MODES = [
   { label: "Game name", data: "name" }, { label: "Game logo (Steam games)", data: "logo" },
+  { label: "Game icon", data: "icon" },
   { label: "Do nothing", data: "none" },
 ];
 
@@ -81,7 +88,12 @@ function Content() {
     const n = JSON.parse(JSON.stringify(s)) as Settings;
     fn(n);
     setS(n);
-    saveSettings(n);
+    return saveSettings(n);
+  };
+  // Clock options are sent to the display as soon as they change.
+  const updateClock = async (fn: (d: Settings["default"]) => void) => {
+    const d = (await update((x) => fn(x.default))).default;
+    if (connected) await run("clock", () => setClock(d.clock_style, d.clock_date, d.clock_24h, d.color));
   };
   const run = async (label: string, fn: () => Promise<unknown>) => {
     setBusy(label);
@@ -143,14 +155,14 @@ function Content() {
         {s.default.mode === "clock" && (
           <>
             <PanelSectionRow>
-              <DropdownItem label="Clock style" rgOptions={opts(["0", "1", "2", "3", "4", "5", "6", "7"])}
-                selectedOption={s.default.clock_style} onChange={(o) => update((x) => { x.default.clock_style = o.data; })} />
+              <DropdownItem label="Clock style" rgOptions={opts(CLOCK_STYLES)}
+                selectedOption={s.default.clock_style} onChange={(o) => updateClock((d) => { d.clock_style = o.data; })} />
             </PanelSectionRow>
             <PanelSectionRow>
-              <ToggleField label="Show date" checked={s.default.clock_date} onChange={(v) => update((x) => { x.default.clock_date = v; })} />
+              <ToggleField label="Show date" checked={s.default.clock_date} onChange={(v) => updateClock((d) => { d.clock_date = v; })} />
             </PanelSectionRow>
             <PanelSectionRow>
-              <ToggleField label="24 hour" checked={s.default.clock_24h} onChange={(v) => update((x) => { x.default.clock_24h = v; })} />
+              <ToggleField label="24 hour" checked={s.default.clock_24h} onChange={(v) => updateClock((d) => { d.clock_24h = v; })} />
             </PanelSectionRow>
           </>
         )}
@@ -168,7 +180,9 @@ function Content() {
         {(s.default.mode === "clock" || s.default.mode === "color" || s.default.mode === "text") && (
           <PanelSectionRow>
             <DropdownItem label="Color" rgOptions={COLORS.map((c, i) => ({ label: c.label, data: i }))}
-              selectedOption={colorIdx(s.default.color)} onChange={(o) => update((x) => { x.default.color = COLORS[o.data].data; })} />
+              selectedOption={colorIdx(s.default.color)} onChange={(o) => s.default.mode === "clock"
+                ? updateClock((d) => { d.color = COLORS[o.data].data; })
+                : update((x) => { x.default.color = COLORS[o.data].data; })} />
           </PanelSectionRow>
         )}
         <PanelSectionRow>
@@ -191,6 +205,10 @@ function Content() {
         <PanelSectionRow>
           <DropdownItem label="Name color" rgOptions={COLORS.map((c, i) => ({ label: c.label, data: i }))}
             selectedOption={colorIdx(s.game.color)} onChange={(o) => update((x) => { x.game.color = COLORS[o.data].data; })} />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <TextField label="Timer in seconds (0 = forever)" mustBeNumeric value={String(s.game.duration)}
+            onChange={(e) => update((x) => { x.game.duration = parseInt(e.target.value, 10) || 0; })} />
         </PanelSectionRow>
         <PanelSectionRow>
           <ToggleField label="Back to default when game exits" checked={s.game.revert_on_exit}

@@ -1,7 +1,10 @@
 import asyncio
+import glob
 import io
 import json
 import os
+import re
+import ssl
 import struct
 import sys
 import urllib.request
@@ -10,7 +13,13 @@ import zlib
 import decky
 
 # Third-party libs (bleak, Pillow) are vendored into py_modules, see scripts/vendor_deps.sh
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "py_modules"))
+PY_MODULES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "py_modules")
+sys.path.insert(0, PY_MODULES)
+
+# Decky Loader's bundled Python has no xml.etree, which dbus_fast (used by bleak) imports
+import xml
+
+xml.__path__.append(os.path.join(PY_MODULES, "stdlib_xml"))
 
 # iDotMatrix BLE protocol (reverse-engineered, see https://github.com/8none1/idotmatrix
 # and https://github.com/derkalle4/python3-idotmatrix-library)
@@ -36,11 +45,12 @@ DEFAULT_SETTINGS = {
     # look when a game starts
     "game": {
         "enabled": True,
-        "mode": "name",  # name | logo | none
+        "mode": "name",  # name | logo | icon | none
         "text_mode": 1,  # 0 replace, 1 marquee, 5 blink, 6 fade ...
         "speed": 95,
         "color": [0, 255, 255],
         "revert_on_exit": True,
+        "duration": 0,  # seconds before going back to default, 0 = forever
     },
     "panel_size": 32,
 }
@@ -55,6 +65,7 @@ FONT_CANDIDATES = [
 
 class Plugin:
     client = None
+    game_timer = None
     lock: asyncio.Lock
     settings: dict
 
@@ -68,6 +79,7 @@ class Plugin:
             asyncio.get_event_loop().create_task(self._safe_connect())
 
     async def _unload(self):
+        self._cancel_game_timer()
         await self.disconnect()
 
     async def _uninstall(self):
@@ -170,25 +182,26 @@ class Plugin:
 
     # ---------- basic commands ----------
     async def screen(self, on: bool) -> bool:
-        await self._send(bytes([5, 0, 7, 1, 1 if on else 0]))
+        await self._send(bytes([5, 0, 7, 1, 1 if on else 0]), response=True)
         return True
 
     async def set_brightness(self, percent: int) -> bool:
         percent = max(5, min(100, int(percent)))
         self.settings["brightness"] = percent
         await self.save_settings(self.settings)
-        await self._send(bytes([5, 0, 4, 128, percent]))
+        await self._send(bytes([5, 0, 4, 128, percent]), response=True)
         return True
 
     async def set_clock(self, style: int, date: bool, h24: bool, color) -> bool:
         r, g, b = [int(c) % 256 for c in color]
         mode = (int(style) & 0x0F) | (128 if date else 0) | (64 if h24 else 0)
-        await self._send(bytes([8, 0, 6, 1, mode, r, g, b]))
+        # unacknowledged, the display can fall back to the Christmas clock after showing text
+        await self._send(bytes([8, 0, 6, 1, mode, r, g, b]), response=True)
         return True
 
     async def set_color(self, color) -> bool:
         r, g, b = [int(c) % 256 for c in color]
-        await self._send(bytes([7, 0, 2, 2, r, g, b]))
+        await self._send(bytes([7, 0, 2, 2, r, g, b]), response=True)
         return True
 
     # ---------- text ----------
@@ -275,23 +288,67 @@ class Plugin:
         # Steam store art; only exists for real Steam apps.
         if appid <= 0 or appid > 0x7FFFFFFF:
             return None
+        # Decky's bundled OpenSSL looks in /usr/lib/ssl, which SteamOS doesn't have
+        context = ssl.create_default_context(cafile="/etc/ssl/cert.pem")
         for url in (
             f"https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/capsule_sm_120.jpg",
             f"https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/header.jpg",
         ):
             try:
                 req = urllib.request.Request(url, headers={"User-Agent": "decky-idotmatrix"})
-                with urllib.request.urlopen(req, timeout=8) as r:
+                with urllib.request.urlopen(req, timeout=8, context=context) as r:
                     return r.read()
             except Exception as e:
                 decky.logger.info(f"logo fetch failed {url}: {e}")
         return None
 
+    # ---------- icons ----------
+    def _find_icon(self, appid: int):
+        """Path of the icon Steam has on disk for a Steam or non-Steam game, or None."""
+        steam = os.path.join(decky.DECKY_USER_HOME, ".local/share/Steam")
+
+        # Steam games: the 32x32 icon is the hash-named jpg in the library cache
+        for path in glob.glob(os.path.join(steam, "appcache/librarycache", str(appid), "*.jpg")):
+            if re.fullmatch(r"[0-9a-f]{40}\.jpg", os.path.basename(path)):
+                return path
+
+        # Non-Steam games: custom artwork, then the icon set on the shortcut
+        for ext in ("png", "jpg", "ico"):
+            for path in glob.glob(os.path.join(steam, "userdata/*/config/grid", f"{appid}_icon.{ext}")):
+                return path
+        for vdf in glob.glob(os.path.join(steam, "userdata/*/config/shortcuts.vdf")):
+            path = self._shortcut_icon(vdf, appid)
+            if path and os.path.isfile(path):
+                return path
+        return None
+
+    def _shortcut_icon(self, vdf: str, appid: int):
+        # shortcuts.vdf is binary: each entry has an int32 "appid" followed by its string fields
+        with open(vdf, "rb") as f:
+            data = f.read()
+        entries = re.split(rb"\x02appid\x00", data, flags=re.IGNORECASE)[1:]
+        for entry in entries:
+            if int.from_bytes(entry[:4], "little") == appid:
+                m = re.search(rb"\x01icon\x00([^\x00]*)\x00", entry, flags=re.IGNORECASE)
+                return m.group(1).decode("utf-8", "replace").strip('"') if m else None
+        return None
+
+    def _icon_png(self, appid: int):
+        try:
+            path = self._find_icon(appid)
+            if not path:
+                return None
+            with open(path, "rb") as f:
+                return self._fit_png(f.read())
+        except Exception as e:
+            decky.logger.error(f"icon load failed for {appid}: {e}")
+            return None
+
     # ---------- high level ----------
     async def apply_default(self) -> bool:
         d = self.settings["default"]
         mode = d["mode"]
-        await self._send(bytes([5, 0, 4, 128, int(self.settings["brightness"])]))
+        await self._send(bytes([5, 0, 4, 128, int(self.settings["brightness"])]), response=True)
         if mode == "off":
             await self.screen(False)
             return True
@@ -304,10 +361,31 @@ class Plugin:
             await self.show_text(d["text"], d["text_mode"], d["speed"], d["color"])
         return True
 
+    def _cancel_game_timer(self):
+        if self.game_timer:
+            self.game_timer.cancel()
+        self.game_timer = None
+
+    async def _revert_after(self, seconds: int):
+        await asyncio.sleep(seconds)
+        try:
+            await self.apply_default()
+        except Exception as e:
+            decky.logger.error(f"game display timer failed: {e}")
+
     async def game_started(self, appid: int, name: str) -> bool:
         g = self.settings["game"]
         if not g["enabled"] or g["mode"] == "none":
             return False
+        self._cancel_game_timer()
+        await self._show_game(appid, name)
+        seconds = int(g["duration"])
+        if seconds > 0:
+            self.game_timer = asyncio.get_event_loop().create_task(self._revert_after(seconds))
+        return True
+
+    async def _show_game(self, appid: int, name: str):
+        g = self.settings["game"]
         await self.screen(True)
         if g["mode"] == "logo":
             loop = asyncio.get_event_loop()
@@ -315,12 +393,19 @@ class Plugin:
             if raw:
                 png = await loop.run_in_executor(None, self._fit_png, raw)
                 await self.show_png(png)
-                return True
+                return
             decky.logger.info("no logo available, falling back to name")
+        elif g["mode"] == "icon":
+            loop = asyncio.get_event_loop()
+            png = await loop.run_in_executor(None, self._icon_png, int(appid))
+            if png:
+                await self.show_png(png)
+                return
+            decky.logger.info("no icon available, falling back to name")
         await self.show_text(name, g["text_mode"], g["speed"], g["color"])
-        return True
 
     async def game_stopped(self) -> bool:
+        self._cancel_game_timer()
         if self.settings["game"]["enabled"] and self.settings["game"]["revert_on_exit"]:
             await self.apply_default()
         return True
