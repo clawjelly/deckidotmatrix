@@ -1,115 +1,226 @@
 import {
   ButtonItem,
+  DropdownItem,
   PanelSection,
   PanelSectionRow,
-  Navigation,
-  staticClasses
+  SliderField,
+  TextField,
+  ToggleField,
+  staticClasses,
 } from "@decky/ui";
-import {
-  addEventListener,
-  removeEventListener,
-  callable,
-  definePlugin,
-  toaster,
-  // routerHook
-} from "@decky/api"
-import { useState } from "react";
-import { FaShip } from "react-icons/fa";
+import { callable, definePlugin, toaster } from "@decky/api";
+import { useEffect, useState } from "react";
+import { FaTh } from "react-icons/fa";
 
-// import logo from "../assets/logo.png";
+type RGB = [number, number, number];
+interface Device { address: string; name: string; rssi: number }
+interface Settings {
+  address: string;
+  name: string;
+  auto_connect: boolean;
+  brightness: number;
+  default: {
+    mode: string; clock_style: number; clock_date: boolean; clock_24h: boolean;
+    color: RGB; text: string; text_mode: number; speed: number;
+  };
+  game: {
+    enabled: boolean; mode: string; text_mode: number; speed: number;
+    color: RGB; revert_on_exit: boolean;
+  };
+}
 
-// This function calls the python function "add", which takes in two numbers and returns their sum (as a number)
-// Note the type annotations:
-//  the first one: [first: number, second: number] is for the arguments
-//  the second one: number is for the return value
-const add = callable<[first: number, second: number], number>("add");
+const getSettings = callable<[], Settings>("get_settings");
+const saveSettings = callable<[Settings], Settings>("save_settings");
+const scan = callable<[], Device[]>("scan");
+const connect = callable<[string, string], boolean>("connect");
+const disconnect = callable<[], boolean>("disconnect");
+const status = callable<[], { connected: boolean; address: string; name: string }>("status");
+const screen = callable<[boolean], boolean>("screen");
+const setBrightness = callable<[number], boolean>("set_brightness");
+const applyDefault = callable<[], boolean>("apply_default");
+const gameStarted = callable<[number, string], boolean>("game_started");
+const gameStopped = callable<[], boolean>("game_stopped");
 
-// This function calls the python function "start_timer", which takes in no arguments and returns nothing.
-// It starts a (python) timer which eventually emits the event 'timer_event'
-const startTimer = callable<[], void>("start_timer");
+const COLORS: { label: string; data: RGB }[] = [
+  { label: "White", data: [255, 255, 255] },
+  { label: "Red", data: [255, 0, 0] },
+  { label: "Green", data: [0, 255, 0] },
+  { label: "Blue", data: [0, 0, 255] },
+  { label: "Cyan", data: [0, 255, 255] },
+  { label: "Yellow", data: [255, 255, 0] },
+  { label: "Magenta", data: [255, 0, 255] },
+  { label: "Orange", data: [255, 128, 0] },
+];
+const colorIdx = (c: RGB) => Math.max(0, COLORS.findIndex((x) => x.data.join() === c.join()));
+const opts = (labels: string[]) => labels.map((label, data) => ({ label, data }));
+const TEXT_MODES = [
+  { label: "Static", data: 0 }, { label: "Scroll left", data: 1 }, { label: "Scroll right", data: 2 },
+  { label: "Scroll up", data: 3 }, { label: "Scroll down", data: 4 }, { label: "Blink", data: 5 },
+  { label: "Fade", data: 6 }, { label: "Tetris", data: 7 }, { label: "Fill", data: 8 },
+];
+const DEFAULT_MODES = [
+  { label: "Clock", data: "clock" }, { label: "Solid color", data: "color" },
+  { label: "Text", data: "text" }, { label: "Display off", data: "off" }, { label: "Leave as is", data: "none" },
+];
+const GAME_MODES = [
+  { label: "Game name", data: "name" }, { label: "Game logo (Steam games)", data: "logo" },
+  { label: "Do nothing", data: "none" },
+];
 
 function Content() {
-  const [result, setResult] = useState<number | undefined>();
+  const [s, setS] = useState<Settings | null>(null);
+  const [connected, setConnected] = useState(false);
+  const [devices, setDevices] = useState<Device[]>([]);
+  const [busy, setBusy] = useState("");
 
-  const onClick = async () => {
-    const result = await add(Math.random(), Math.random());
-    setResult(result);
+  const refresh = async () => setConnected((await status()).connected);
+  useEffect(() => { getSettings().then(setS); refresh(); }, []);
+  if (!s) return <PanelSection title="iDotMatrix">Loading…</PanelSection>;
+
+  const update = (fn: (x: Settings) => void) => {
+    const n = JSON.parse(JSON.stringify(s)) as Settings;
+    fn(n);
+    setS(n);
+    saveSettings(n);
+  };
+  const run = async (label: string, fn: () => Promise<unknown>) => {
+    setBusy(label);
+    try { await fn(); } catch (e) { toaster.toast({ title: "iDotMatrix", body: String(e) }); }
+    setBusy("");
+    refresh();
   };
 
   return (
-    <PanelSection title="Panel Section">
-      <PanelSectionRow>
-        <ButtonItem
-          layout="below"
-          onClick={onClick}
-        >
-          {result ?? "Add two numbers via Python"}
-        </ButtonItem>
-      </PanelSectionRow>
-      <PanelSectionRow>
-        <ButtonItem
-          layout="below"
-          onClick={() => startTimer()}
-        >
-          {"Start Python timer"}
-        </ButtonItem>
-      </PanelSectionRow>
+    <>
+      <PanelSection title="Connection">
+        <PanelSectionRow>
+          <div>{connected ? `Connected: ${s.name || s.address}` : s.address ? `Not connected (${s.name || s.address})` : "No device set up"}</div>
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ButtonItem layout="below" disabled={!!busy} onClick={() => run("scan", async () => setDevices(await scan()))}>
+            {busy === "scan" ? "Scanning…" : "Scan for displays"}
+          </ButtonItem>
+        </PanelSectionRow>
+        {devices.map((d) => (
+          <PanelSectionRow key={d.address}>
+            <ButtonItem layout="below" disabled={!!busy}
+              onClick={() => run("connect", async () => { await connect(d.address, d.name); const n = await getSettings(); setS(n); })}>
+              Connect to {d.name} ({d.rssi} dBm)
+            </ButtonItem>
+          </PanelSectionRow>
+        ))}
+        {s.address && (
+          <PanelSectionRow>
+            <ButtonItem layout="below" disabled={!!busy}
+              onClick={() => run("toggle", async () => { connected ? await disconnect() : await connect("", ""); })}>
+              {connected ? "Disconnect" : "Reconnect"}
+            </ButtonItem>
+          </PanelSectionRow>
+        )}
+        <PanelSectionRow>
+          <ToggleField label="Connect on startup" checked={s.auto_connect} onChange={(v) => update((x) => { x.auto_connect = v; })} />
+        </PanelSectionRow>
+      </PanelSection>
 
-      {/* <PanelSectionRow>
-        <div style={{ display: "flex", justifyContent: "center" }}>
-          <img src={logo} />
-        </div>
-      </PanelSectionRow> */}
+      <PanelSection title="Display">
+        <PanelSectionRow>
+          <SliderField label="Brightness" min={5} max={100} step={5} value={s.brightness} showValue
+            onChange={(v) => { update((x) => { x.brightness = v; }); if (connected) setBrightness(v).catch(() => {}); }} />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ButtonItem layout="below" disabled={!connected} onClick={() => run("on", () => screen(true))}>Screen on</ButtonItem>
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ButtonItem layout="below" disabled={!connected} onClick={() => run("off", () => screen(false))}>Screen off</ButtonItem>
+        </PanelSectionRow>
+      </PanelSection>
 
-      {/*<PanelSectionRow>
-        <ButtonItem
-          layout="below"
-          onClick={() => {
-            Navigation.Navigate("/decky-plugin-test");
-            Navigation.CloseSideMenus();
-          }}
-        >
-          Router
-        </ButtonItem>
-      </PanelSectionRow>*/}
-    </PanelSection>
+      <PanelSection title="Default look">
+        <PanelSectionRow>
+          <DropdownItem label="Mode" rgOptions={DEFAULT_MODES} selectedOption={s.default.mode}
+            onChange={(o) => update((x) => { x.default.mode = o.data; })} />
+        </PanelSectionRow>
+        {s.default.mode === "clock" && (
+          <>
+            <PanelSectionRow>
+              <DropdownItem label="Clock style" rgOptions={opts(["0", "1", "2", "3", "4", "5", "6", "7"])}
+                selectedOption={s.default.clock_style} onChange={(o) => update((x) => { x.default.clock_style = o.data; })} />
+            </PanelSectionRow>
+            <PanelSectionRow>
+              <ToggleField label="Show date" checked={s.default.clock_date} onChange={(v) => update((x) => { x.default.clock_date = v; })} />
+            </PanelSectionRow>
+            <PanelSectionRow>
+              <ToggleField label="24 hour" checked={s.default.clock_24h} onChange={(v) => update((x) => { x.default.clock_24h = v; })} />
+            </PanelSectionRow>
+          </>
+        )}
+        {s.default.mode === "text" && (
+          <>
+            <PanelSectionRow>
+              <TextField label="Text" value={s.default.text} onChange={(e) => update((x) => { x.default.text = e.target.value; })} />
+            </PanelSectionRow>
+            <PanelSectionRow>
+              <DropdownItem label="Animation" rgOptions={TEXT_MODES} selectedOption={s.default.text_mode}
+                onChange={(o) => update((x) => { x.default.text_mode = o.data; })} />
+            </PanelSectionRow>
+          </>
+        )}
+        {(s.default.mode === "clock" || s.default.mode === "color" || s.default.mode === "text") && (
+          <PanelSectionRow>
+            <DropdownItem label="Color" rgOptions={COLORS.map((c, i) => ({ label: c.label, data: i }))}
+              selectedOption={colorIdx(s.default.color)} onChange={(o) => update((x) => { x.default.color = COLORS[o.data].data; })} />
+          </PanelSectionRow>
+        )}
+        <PanelSectionRow>
+          <ButtonItem layout="below" disabled={!connected} onClick={() => run("apply", applyDefault)}>Apply default now</ButtonItem>
+        </PanelSectionRow>
+      </PanelSection>
+
+      <PanelSection title="When a game starts">
+        <PanelSectionRow>
+          <ToggleField label="Enabled" checked={s.game.enabled} onChange={(v) => update((x) => { x.game.enabled = v; })} />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <DropdownItem label="Show" rgOptions={GAME_MODES} selectedOption={s.game.mode}
+            onChange={(o) => update((x) => { x.game.mode = o.data; })} />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <DropdownItem label="Name animation" rgOptions={TEXT_MODES} selectedOption={s.game.text_mode}
+            onChange={(o) => update((x) => { x.game.text_mode = o.data; })} />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <DropdownItem label="Name color" rgOptions={COLORS.map((c, i) => ({ label: c.label, data: i }))}
+            selectedOption={colorIdx(s.game.color)} onChange={(o) => update((x) => { x.game.color = COLORS[o.data].data; })} />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ToggleField label="Back to default when game exits" checked={s.game.revert_on_exit}
+            onChange={(v) => update((x) => { x.game.revert_on_exit = v; })} />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ButtonItem layout="below" disabled={!connected} onClick={() => run("test", () => gameStarted(620, "Portal 2"))}>
+            Test with "Portal 2"
+          </ButtonItem>
+        </PanelSectionRow>
+      </PanelSection>
+    </>
   );
-};
+}
 
 export default definePlugin(() => {
-  console.log("Template plugin initializing, this is called once on frontend startup")
-
-  // serverApi.routerHook.addRoute("/decky-plugin-test", DeckyPluginRouterTest, {
-  //   exact: true,
-  // });
-
-  // Add an event listener to the "timer_event" event from the backend
-  const listener = addEventListener<[
-    test1: string,
-    test2: boolean,
-    test3: number
-  ]>("timer_event", (test1, test2, test3) => {
-    console.log("Template got timer_event with:", test1, test2, test3)
-    toaster.toast({
-      title: "template got timer_event",
-      body: `${test1}, ${test2}, ${test3}`
-    });
+  const sc = (window as any).SteamClient;
+  const reg = sc?.GameSessions?.RegisterForAppLifetimeNotifications?.((n: { unAppID: number; bRunning: boolean }) => {
+    const name = (window as any).appStore?.GetAppOverviewByAppID?.(n.unAppID)?.display_name ?? `App ${n.unAppID}`;
+    const p = n.bRunning ? gameStarted(n.unAppID, name) : gameStopped();
+    p.catch(() => {});
   });
 
   return {
-    // The name shown in various decky menus
-    name: "Test Plugin",
-    // The element displayed at the top of your plugin's menu
-    titleView: <>"Decky Example Plugin"</>,
-    // The content of your plugin's menu
+    name: "iDotMatrix",
+    titleView: <div className={staticClasses.Title}>iDotMatrix</div>,
     content: <Content />,
-    // The icon displayed in the plugin list
-    icon: <FaShip />,
-    // The function triggered when your plugin unloads
+    icon: <FaTh />,
     onDismount() {
-      console.log("Unloading")
-      removeEventListener("timer_event", listener);
-      // serverApi.routerHook.removeRoute("/decky-plugin-test");
+      reg?.unregister?.();
     },
   };
 });

@@ -57,3 +57,5 @@ cli/*
 cli/decky
 
 .direnv/
+py_modules/*
+!py_modules/.keep
